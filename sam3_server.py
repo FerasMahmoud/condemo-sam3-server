@@ -2944,9 +2944,26 @@ def _scan_pil(im: Image.Image, threshold: float, negatives: int,
             except Exception as e:
                 print("batch text-encode fallback -> sequential:", str(e)[:130], flush=True)
                 per_prompt = None
-        if per_prompt is None:  # proven sequential path
+        if per_prompt is None:  # proven sequential path — sprint 2026-06-13 PARALLELISED
             state = PROC.set_image(im)
-            per_prompt = [_dets_from_out(PROC.set_text_prompt(prompt=p, state=state), W, H) for p in flat]
+            # ── Parallel per-prompt decode on _SCAN_EXECUTOR (4-worker pool, see pool doc-block).
+            # The shared `state` is read-only after PROC.set_image() returns — each worker thread
+            # issues its own PROC.set_text_prompt against the SAME state and collects dets.
+            # executor.map preserves order → per_prompt stays index-aligned to `flat` so the
+            # downstream pos_index / neg_idx lookups are byte-identical to the serial path.
+            # Defensive serial fallback: if the pool itself errors (shutdown race, OOM, etc.),
+            # we degrade gracefully to a single-threaded decode — never break a scan.
+            def _decode_one_prompt(p):
+                out = PROC.set_text_prompt(prompt=p, state=state)
+                return _dets_from_out(out, W, H)
+            if _SCAN_EXECUTOR is not None and len(flat) >= 2:
+                try:
+                    per_prompt = list(_SCAN_EXECUTOR.map(_decode_one_prompt, flat))
+                except Exception as _e:
+                    print("[scan-executor fallback:serial]", str(_e)[:120], flush=True)
+                    per_prompt = [_decode_one_prompt(p) for p in flat]
+            else:
+                per_prompt = [_decode_one_prompt(p) for p in flat]
 
         for cls, (idxs, label) in pos_index.items():
             d = []
@@ -3512,7 +3529,15 @@ async def infer_multi(file: UploadFile = File(...), threshold: float = Form(0.3)
         return JSONResponse(_hit)
 
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB"); W, H = im.size
-    classes, neg_bboxes, suppressed, encode_ms, total_ms = _scan_pil(im, threshold, negatives, cfg)
+    # ── GPU serialisation: hold _gpu_lock for the WHOLE scan (encode + parallel decode)
+    # so two concurrent /infer_multi calls don't fight over the same model state. The lock
+    # is asyncio.Lock; the sync _scan_pil call runs under run_in_executor to keep the
+    # event loop responsive. (Sprint 2026-06-13, lower-scope: parallels the per-prompt
+    # decode inside _scan_pil — see _SCAN_EXECUTOR doc-block.) ──
+    loop = asyncio.get_running_loop()
+    async with _gpu_lock:
+        classes, neg_bboxes, suppressed, encode_ms, total_ms = await loop.run_in_executor(
+            None, _scan_pil, im, threshold, int(negatives), cfg)
     _result = {
         "source": f"sam3-{domain}-multi", "w": W, "h": H,
         "encodeMs": encode_ms, "totalMs": total_ms,
@@ -3623,7 +3648,13 @@ async def analyze_video(
             try:
                 # SPEED: negatives=0 — skip 19 neg-prompt decodes per frame.
                 # The dedup/master-list tolerates FPs; Deep Analyze gives the full-quality scan.
-                classes, _neg_bboxes, _suppressed, _enc_ms, _tot_ms = _scan_pil(pil_im, threshold, 0, _video_cfg)
+                # ── GPU serialisation (sprint 2026-06-13): per-frame _gpu_lock + run_in_executor
+                # so a long video doesn't lock out /infer_multi (or other endpoints) for its
+                # entire duration — the lock is held ONLY for the active scan. ──
+                _vloop = asyncio.get_running_loop()
+                async with _gpu_lock:
+                    classes, _neg_bboxes, _suppressed, _enc_ms, _tot_ms = await _vloop.run_in_executor(
+                        None, _scan_pil, pil_im, threshold, 0, _video_cfg)
                 if domain == "defect":
                     # Walkthrough-only spatial prior: floor_* dets centered in the top of
                     # the frame are wall cross-fires unless very confident. (Photos are
@@ -3685,6 +3716,23 @@ import concurrent.futures
 _INFER_WORKERS: int = int(os.environ.get("SAM3_INFER_WORKERS", "8"))
 _INFER_EXECUTOR: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
     max_workers=_INFER_WORKERS, thread_name_prefix="sam3-infer")
+
+# ── /infer_multi scan-path executor (sprint 2026-06-13, lower-scope) ──────────
+# _scan_pil's serial fallback (line 2949) loops over ALL flat prompts (16 pos + 19 neg = 35
+# decodes) one-at-a-time on the GPU. That blocks the wall clock at ~150ms/decode (~2.4s
+# after a ~500ms encode). The L1 path above already uses _INFER_EXECUTOR for its 4-8 L1
+# classes; the SCAN path is the bigger win (35 decodes vs 4-8) so it gets its own
+# ThreadPoolExecutor with a CONSERVATIVE 4 workers (per the spec: "start with N=4
+# concurrency (don't oversubscribe GPU)"). Keeping a separate pool means the L1 fast event
+# on /infer/stream is not starved when a heavy 35-prompt /infer_multi is in flight — the
+# two pools run side-by-side and the CUDA stream re-serialises the actual kernels.
+# Set SAM3_SCAN_WORKERS=0 to FORCE the proven serial path (regression guard).
+import os as _os_scan
+_SCAN_WORKERS: int = int(_os_scan.environ.get("SAM3_SCAN_WORKERS", "4"))
+_SCAN_EXECUTOR = None
+if _SCAN_WORKERS > 0:
+    _SCAN_EXECUTOR: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=_SCAN_WORKERS, thread_name_prefix="sam3-scan")
 
 def _bbox_iou(a, b):
     """Axis-aligned bbox IoU.  a/b = (x0,y0,x1,y1) normalised."""
